@@ -141,6 +141,131 @@ Recovery from attacker-initiated rotation: re-run the magic-link flow to get wha
 
 ---
 
+## Delegated Agent Read Access
+
+Delegated agent tokens give an agent the same read decision as the named user for a known Drophere URL. They do not copy browser cookies and do not give the agent the account API key. Each token has the exact `artifact:read` scope, a mandatory expiry, optional one-artifact scope, and immediate revocation.
+
+The parity contract covers `GET` and `HEAD` for hosted static files at direct artifact URLs, handle URLs, and active custom-domain URLs. It does not include JavaScript execution, browser rendering, enumeration, publishing, editing, visit analytics, the artifact store, proxy routes, collaboration authority, or other mutations.
+
+### Create a token
+
+```
+POST /api/v1/me/agent-access-tokens
+```
+
+**Auth:** Account Bearer token or signed-in account browser session. Cookie-authenticated mutations require the exact platform `Origin`.
+
+```json
+{
+  "name": "Research agent",
+  "ttlSeconds": 2592000,
+  "artifactSlug": "raw-seal"
+}
+```
+
+`artifactSlug` is optional. `ttlSeconds` must be from 3,600 to 7,776,000 seconds. The default is 30 days.
+Account token creation is limited to 20 requests per hour per user.
+
+**Response (201):**
+
+```json
+{
+  "token": "dat_...",
+  "grant": {
+    "id": "uuid",
+    "name": "Research agent",
+    "scopes": ["artifact:read"],
+    "artifactSlug": "raw-seal",
+    "expiresAt": "2026-10-01T00:00:00.000Z",
+    "revokedAt": null,
+    "lastUsedAt": null
+  },
+  "warning": "Store this token now. Drophere will not return it again."
+}
+```
+
+Only the SHA-256 token hash is stored. The raw token is returned once.
+
+### List and revoke tokens
+
+```
+GET    /api/v1/me/agent-access-tokens?limit=100&cursor=<opaque>
+DELETE /api/v1/me/agent-access-tokens/:id
+```
+
+Both routes require account authentication. The list contains only active account-issued grants. `limit` must be from 1 to 100 and defaults to 100. Results use `created_at DESC, id DESC`; pass the opaque `pagination.nextCursor` into the next request until it is `null`. The response includes `pagination.limit`, `returned`, `hasMore`, and `nextCursor`. The account page follows all pages before rendering the active-grant list. Revocation takes effect on the next request.
+
+### Read a hosted URL directly
+
+```bash
+curl "https://raw-seal.drophere.cc/" \
+  -H "Authorization: Bearer $DROPHERE_AGENT_TOKEN" \
+  -H "Accept: application/json"
+```
+
+Successful static reads return the real file bytes. Protected responses use `Cache-Control: private, no-store`, have no `ETag` or `Set-Cookie`, and vary on `Authorization`. Missing or invalid tokens return `401`; an authenticated identity outside the current allowlist returns `403`. The live artifact policy is checked on every request.
+
+`HEAD` returns the same static status and headers without a body. A delegated token used with another method returns `405` before any store, proxy, or password handler runs. Agent reads are limited to 120 requests per minute per token. MCP reads are also capped at 160 KiB per response and use byte cursors for larger files.
+
+### Password approval
+
+Password-protected artifacts require a user-approved proof bound to the token, artifact slug, and current password version.
+
+```
+POST /api/v1/agent-access/requests
+Authorization: Bearer dat_...
+```
+
+```json
+{ "url": "https://raw-seal.drophere.cc/" }
+```
+
+The response returns a single-use, 10-minute `approvalUrl`. The user opens that platform URL in a signed-in browser and enters the page password. Drophere verifies that the account email matches the delegated identity. Password verification is limited to 10 attempts per minute for one approval. The proof expires after at most 30 days, never outlives the token, and stops working when the password version changes or the token is revoked.
+
+For a programmatic account client, `POST /api/v1/agent-access/approve` accepts `challenge`, `csrf`, and `password`. The browser form posts the same values to `POST /agent-access/approve` with exact-origin and account-session checks.
+
+### Visitor token exchange
+
+An allowed visitor can exchange the existing artifact-bound email code for a token that is limited to that artifact:
+
+```
+POST /api/v1/visitor/agent-access-token
+```
+
+```json
+{
+  "email": "visitor@example.com",
+  "code": "ABCD-EFGH",
+  "slug": "raw-seal",
+  "name": "Visitor agent",
+  "ttlSeconds": 2592000
+}
+```
+
+The code remains single-use and must be valid for the same artifact. Before code verification, the exchange is limited to 10 attempts per minute for one artifact and normalized email plus 30 attempts per minute for one artifact and client IP. A missing or failed rate limiter returns `503`; a denied attempt returns `429`. Both cases stop before code verification or token creation.
+
+The true artifact owner can list and individually revoke visitor-issued grants:
+
+```
+GET    /api/v1/artifact/:slug/visitor-agent-access-tokens
+DELETE /api/v1/artifact/:slug/visitor-agent-access-tokens/:id
+```
+
+These routes require account authentication on the platform host. Cookie-authenticated deletion requires the exact platform `Origin`. An allowlisted visitor or other non-owner receives `404`. Responses contain grant metadata only and use `Cache-Control: private, no-store`; raw tokens and token hashes are never returned. Revocation atomically matches the grant ID, artifact slug, visitor source, and current artifact owner.
+
+### MCP connection
+
+Use a delegated token only as a Bearer header on `https://drophere.cc/mcp`. The path-token form does not accept delegated tokens.
+
+The delegated MCP server exposes exactly two tools:
+
+- `drophere_read_url`: reads a known direct, handle, or active custom-domain URL. It resolves the URL in Drophere, then fetches the canonical direct artifact host. It never forwards the token to the supplied custom hostname.
+- `drophere_fetch`: compatibility fetch for one known artifact slug. It returns the actual entrypoint text, not metadata only.
+
+The account-authenticated MCP server also exposes `drophere_read_url`, plus the normal owner tools. It uses the account identity for the live allowlist decision.
+
+---
+
 ## Billing
 
 ### Plans

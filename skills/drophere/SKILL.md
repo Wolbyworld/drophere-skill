@@ -208,6 +208,31 @@ curl -s "https://drophere.cc/api/v1/skill/docs"
 - Agents with a valid API key whose email is in the allowlist can access restricted pages directly via Bearer token.
 - The artifact owner always has access to their own restricted artifacts.
 
+### Read a protected page as the user
+
+When the user gives a known Drophere page URL and browser access works but an agent read fails, use delegated agent access. Do not ask for browser cookies or copy them. Do not use a full account API key when a read-only token is sufficient.
+
+The user creates an expiring `dat_` token in the account Setup tab or with `POST /api/v1/me/agent-access-tokens`. The raw token is returned once. It has only `artifact:read`, can be limited to one artifact, and can be revoked through the account page or API.
+
+Prefer MCP:
+
+- Connect `https://drophere.cc/mcp` with `Authorization: Bearer dat_...`. Do not put a delegated token in the MCP URL path.
+- Call `drophere_read_url` with the exact user-supplied direct, handle, or custom-domain URL. This returns the real hosted content and does not search or enumerate.
+- Use `drophere_fetch` only when the known identifier is the direct artifact slug.
+- Follow `nextOffset` when `truncated` is true. Each response is limited to 160 KiB.
+
+Direct HTTP is also supported for hosted static `GET` and `HEAD` requests:
+
+```bash
+curl "https://raw-seal.drophere.cc/" \
+  -H "Authorization: Bearer $DROPHERE_AGENT_TOKEN" \
+  -H "Accept: application/json"
+```
+
+The parity contract is authorization and content access for known static URLs. It does not promise browser rendering or JavaScript execution. Proxy paths, artifact store paths, visit analytics, collaboration authority, search, and mutations are outside the delegated surface.
+
+If the page is password protected, call `POST /api/v1/agent-access/requests` with the delegated token and exact page URL. Give the returned approval URL to the user. Continue only after the matching signed-in user opens it and enters the page password. The approval is single-use, expires in 10 minutes, and is bound to the token, artifact, and current password version.
+
 ### When to ask about access control
 
 If the user's content appears internal, sensitive, or intended for a specific audience (e.g., "for the team", "client review", "internal dashboard", company data), ask whether to restrict access before publishing:
