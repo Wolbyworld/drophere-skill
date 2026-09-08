@@ -29,6 +29,75 @@ version IDs, and URLs rather than full file bodies whenever possible.
 
 ## Authentication
 
+### Google Browser Sign-in
+
+When enabled, **Sign in with Google** on the canonical `/account` page is an
+alternative to email-code login. Google and email resolve to the same account;
+existing user IDs, API keys, files, billing records, and access grants remain in
+place. Agents continue to use the supported API-key or delegated-token paths.
+Google sign-in does not authorize an agent grant or bypass a file password.
+
+`GET /api/auth/providers` returns public availability and client configuration:
+
+```json
+{ "google": { "enabled": true, "clientId": "<web-client-id>.apps.googleusercontent.com" } }
+```
+
+Use the official Google Identity Services button on the canonical platform
+origin. The credential callback posts to the same origin. The server validates
+the token signature, issuer, audience, presenter, expiry, and attempt nonce.
+Provider tokens are not accepted as Drophere Bearer credentials.
+
+| Method and route | Request | Result |
+|---|---|---|
+| `POST /api/auth/federated/challenge` | `provider: "google"`, `purpose: "account"` or `"browser"`, SHA-256 `codeChallenge`, optional `returnContext` | `attemptId`, `nonce`, `expiresIn: 600`, validated `returnTo` |
+| `POST /api/auth/google/complete` | `attemptId`, `codeVerifier`, `idToken` | Completed login, or HTTP 202 with `emailVerificationRequired`, `attemptId`, and `email` |
+| `POST /api/auth/federated/request-email` | `attemptId`, `codeVerifier` | Send a code to the email fixed by the verified attempt |
+| `POST /api/auth/federated/verify-email` | `attemptId`, `codeVerifier`, `code` | Consume the bound email proof and complete login |
+| `POST /api/auth/federated/cancel` | `attemptId`, `codeVerifier` | Invalidate that pending attempt |
+
+These POST routes require JSON and the exact canonical origin, a host-only
+browser binding cookie, and the attempt verifier where applicable. Attempts
+expire after ten minutes and can complete once. The client serializes cookie
+mutations across tabs and rejects stale callbacks. Cancelling a fetch alone is
+not sufficient to cancel server-side login.
+
+Completion returns `success`, `email`, `isNewUser`, and `returnTo`, and sets the
+existing HttpOnly `dh_account` cookie. Only an `account`-purpose attempt returns
+the account's existing `apiKey`, for the current account dashboard. A
+`browser`-purpose attempt never returns an API key. The purpose cannot change
+after challenge creation. Never place provider tokens or account keys in
+return URLs, messages to another frame, or logs.
+
+For a first Google login, verified Gmail and Workspace identities can match the
+existing normalized email account. Other Google email addresses require a
+separate mailbox code bound to the verified subject, attempt, and email. An
+ordinary email-login code cannot link a Google identity. Later logins resolve
+the stable Google subject first; an email change does not move the identity to
+another Drophere account.
+
+Supported `returnContext` values are `{kind:"account",tab?,upgrade?}`,
+`{kind:"artifact",url}`, and `{kind:"agent-approval",challenge,csrf}`. The server
+validates account options, resolves active artifact routes, and checks that an
+approval reference is live. Custom-domain entries return to the corresponding
+platform artifact URL because platform cookies do not cover unrelated domains.
+Agent approval still requires its explicit approval and page-password checks.
+Login links carry context in the URL fragment; the credential exchange uses
+JSON POST bodies.
+
+The email fallback on this browser-purpose page uses
+`POST /api/auth/browser/request-code` with `{email,returnContext}` and
+`POST /api/auth/browser/verify-code` with `{email,code,returnContext}`. When
+supplied, the context requires the exact platform origin and is validated
+before code consumption. Successful verification returns
+`{success:true,email,returnTo}` and the account cookie, never an API key.
+Existing callers may omit `returnContext`; their return destination is `/account`.
+
+Malformed requests return 400/415, invalid identity returns 401, an untrusted
+origin returns 403, expired/conflicting attempts return 409, rate limits return
+429, and provider/service unavailability returns 503. Disabling Google also
+blocks pending proof completion. Email-code login remains available.
+
 ### Request Code
 
 Send a magic-link verification code to an email address.
