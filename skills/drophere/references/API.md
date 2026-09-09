@@ -40,13 +40,38 @@ Google sign-in does not authorize an agent grant or bypass a file password.
 `GET /api/auth/providers` returns public availability and client configuration:
 
 ```json
-{ "google": { "enabled": true, "clientId": "<web-client-id>.apps.googleusercontent.com" } }
+{ "google": { "enabled": true, "clientId": "<web-client-id>.apps.googleusercontent.com", "redirectEnabled": false } }
 ```
 
 Use the official Google Identity Services button on the canonical platform
 origin. The credential callback posts to the same origin. The server validates
 the token signature, issuer, audience, presenter, expiry, and attempt nonce.
 Provider tokens are not accepted as Drophere Bearer credentials.
+
+When `redirectEnabled` is true, protected pages use a branded Google link that
+opens `/auth/google` on the trusted platform origin in the same tab. This page
+starts Google automatically; there is no second sign-in button to click. The
+existing `/account` Google button keeps its GIS popup flow. No Google script or
+credential exchange runs on a user-uploaded artifact origin.
+
+The direct path uses an authorization code with PKCE, nonce, a signed host-only
+binding cookie, and single-use server state. It requires a server-only client
+secret and an exact registered callback URI. The callback never sets an account
+session itself: completion resumes on the trusted page under the existing
+cross-tab mutation lock and the original sign-in intent. It returns to the
+server-validated file URL, or requires the same bound mailbox proof as GIS.
+
+| Method and route | Request | Result |
+|---|---|---|
+| `POST /api/auth/google/redirect/start` | Browser-purpose `attemptId`, `codeVerifier` from a challenge | Fixed Google authorization URL and HttpOnly redirect-binding cookie |
+| `GET /api/auth/google/redirect/callback` | Google `code` and `state`, bound cookies | Single-use server exchange, then redirect to trusted completion UI; no API key or account cookie |
+| `POST /api/auth/google/redirect/resume` | Original `attemptId`, bound cookies | Browser login result, or HTTP 202 with bound `email`, `attemptId`, and `codeVerifier` for mailbox proof |
+
+The redirect POST routes require the exact platform origin and JSON. Callback
+query parameters are redacted from application logs; responses use `no-store`
+and `no-referrer`. Provider errors are not reflected to the browser. Disabling
+either Google login or redirect login stops pending redirects. No refresh token
+or access to Gmail/Drive is requested or stored.
 
 | Method and route | Request | Result |
 |---|---|---|
