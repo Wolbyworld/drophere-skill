@@ -797,7 +797,7 @@ Update an existing artifact. Files with matching hashes are skipped (no re-uploa
 PUT /api/v1/artifact/:slug
 ```
 
-**Auth:** Optional (Bearer token OR `claimToken` in body for anonymous OR edit grant token via `X-Drophere-Edit-Token`)
+**Auth:** Optional (owner or [editor](#artifact-editors) Bearer token OR `claimToken` in body for anonymous OR edit grant token via `X-Drophere-Edit-Token`)
 
 **Body:**
 ```json
@@ -836,12 +836,13 @@ PUT /api/v1/artifact/:slug
 ```
 
 - Only files in `uploads` need to be uploaded. Files in `skipped` matched by hash and will be copied server-side during finalize.
-- Edit-token updates default to `manifestMode: "merge"`: supplied paths are changed or added, omitted paths carry forward, and deletion requires `deletePaths`. `manifestMode: "replace"` explicitly treats `files` as the complete manifest. Edit grants must send `baseVersionId`; Drophere rejects stale updates with `409`.
+- Edit-token updates default to `manifestMode: "merge"`: supplied paths are changed or added, omitted paths carry forward, and deletion requires `deletePaths`. `manifestMode: "replace"` explicitly treats `files` as the complete manifest. Edit grants and [editors](#artifact-editors) must send `baseVersionId`; Drophere rejects stale updates with `409`. When it is omitted the response is `400` with `code: "BASE_VERSION_REQUIRED"` and the artifact's `currentVersionId`.
 - If a pending version was created with a bad manifest or bad files, prefer another update with the corrected manifest, or discard the pending version when appropriate. Use full artifact deletion only when you intend to remove the live artifact and all versions.
 
 **Errors:**
 | Status | Error |
 |--------|-------|
+| 400 | `BASE_VERSION_REQUIRED` — edit grant or editor omitted `baseVersionId` (response includes `currentVersionId`) |
 | 403 | Invalid or missing claim token / You do not own this artifact |
 | 404 | Artifact not found |
 | 409 | Base version changed; recreate update from current version |
@@ -859,7 +860,7 @@ to save without changing the live site.
 POST /api/v1/artifact/:slug/finalize
 ```
 
-**Auth:** Optional (Bearer token OR `claimToken` in body OR edit grant token via `X-Drophere-Edit-Token`)
+**Auth:** Optional (owner or [editor](#artifact-editors) Bearer token OR `claimToken` in body OR edit grant token via `X-Drophere-Edit-Token`)
 
 **Body:**
 ```json
@@ -933,6 +934,7 @@ POST /api/v1/artifact/:slug/edit-grants
     "id": "550e8400-e29b-41d4-a716-446655440000",
     "slug": "bold-canvas",
     "name": "builder agent",
+    "email": null,
     "kind": "editor",
     "scopes": ["deploy", "manifest:read", "source:read", "comments:read"],
     "expiresAt": "2026-06-29T12:00:00.000Z",
@@ -954,7 +956,7 @@ GET /api/v1/artifact/:slug/edit-grants?includeRevoked=false
 
 **Auth:** Required (artifact owner Bearer token)
 
-Returns grant metadata without token values.
+Returns grant metadata without token values. Account-bound [editors](#artifact-editors) also appear here with their `email` set.
 
 #### Revoke Edit Grant
 
@@ -1125,6 +1127,88 @@ An editor grant may also call `GET /api/v1/artifact/:slug/comments?status=open&l
 | 502 | `EDIT_STORAGE_FAILED` |
 
 These editor operations are exposed through REST and the bundled `edit.mjs` CLI, including batched operations files. They are intentionally not MCP tools: the edit token is a collaborator credential, while the Drophere MCP server is authenticated as the artifact owner. This keeps artifact-owner authority separate from delegated editor authority.
+
+### Artifact Editors
+
+Let other drophere accounts edit an artifact with their own API key — no token to hand over. The owner adds an editor by email; once that person signs in to drophere with the same email, their normal Bearer API key can update and finalize the artifact. Editors are account-bound [edit grants](#artifact-edit-grants): they have the same limits (no delete, rollback, access/password changes, comment moderation, variables, proxy owner variables, routing, duplication, or editor/grant management), the same `baseVersionId` conflict checks, and every version they publish is attributed to their account.
+
+Only the owner can manage editors. Removing an editor takes effect immediately, including for versions they left pending.
+
+#### Add Editor
+
+```
+POST /api/v1/artifact/:slug/editors
+```
+
+**Auth:** Required (artifact owner Bearer token)
+
+**Body:**
+```json
+{
+  "email": "teammate@example.com",
+  "kind": "editor",
+  "name": "Teammate",
+  "ttlSeconds": 604800
+}
+```
+
+`email` is required and stored lowercase. `kind` defaults to `editor` (`deploy`, `manifest:read`, `source:read`, `comments:read`); `deploy` grants publishing only. `name`, and `ttlSeconds` or `expiresAt`, are optional.
+
+**Response (201):**
+```json
+{
+  "editor": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "slug": "bold-canvas",
+    "name": "Teammate",
+    "email": "teammate@example.com",
+    "kind": "editor",
+    "scopes": ["deploy", "manifest:read", "source:read", "comments:read"],
+    "expiresAt": "2026-10-22T12:00:00.000Z",
+    "revokedAt": null,
+    "lastUsedAt": null,
+    "createdAt": "2026-10-15T12:00:00.000Z",
+    "updatedAt": "2026-10-15T12:00:00.000Z"
+  }
+}
+```
+
+**Errors:**
+| Status | Code | Error |
+|--------|------|-------|
+| 400 | `INVALID_EMAIL` | A valid email is required |
+| 400 | `EDITOR_IS_OWNER` | The owner already has full access |
+| 400 | `INVALID_KIND` / `INVALID_EXPIRY` | Invalid `kind`, `ttlSeconds`, or `expiresAt` |
+| 403 | `NOT_OWNER` / `MACHINE_ARTIFACT` | Caller does not own the artifact / machine artifacts are not supported |
+| 404 | `ARTIFACT_NOT_FOUND` | Artifact not found |
+| 409 | `EDITOR_EXISTS` | This email is already an active editor |
+| 410 | `ARTIFACT_EXPIRED` | Artifact has expired |
+
+#### List Editors
+
+```
+GET /api/v1/artifact/:slug/editors?includeRevoked=false
+```
+
+**Auth:** Required (artifact owner Bearer token)
+
+**Response (200):** `{ "editors": [ /* editor objects as above */ ] }`
+
+#### Remove Editor
+
+```
+DELETE /api/v1/artifact/:slug/editors/:editor
+```
+
+**Auth:** Required (artifact owner Bearer token)
+
+`:editor` is the editor `id` or the URL-encoded email. Returns `{ "editor": { ... }, "revoked": true }`, or `404` `EDITOR_NOT_FOUND` when there is no active editor to remove.
+
+#### Publishing as an editor
+
+Use the regular [update](#update-artifact-incremental-deploy) → upload → [finalize](#finalize-or-save-an-artifact-version) flow with your own API key, and send the live version as `baseVersionId`. If you don't know it, send the update without it: the `400 BASE_VERSION_REQUIRED` response carries `currentVersionId`. Editor updates default to `manifestMode: "merge"`; send `"replace"` to publish a complete directory. The skill's `publish.mjs --slug <slug>` does this automatically.
+
+MCP: `drophere_add_editor`, `drophere_list_editors`, `drophere_remove_editor` (owner-only). Publishing as an editor is REST-only for now; the MCP publish tools still require ownership.
 
 ### Version History
 
@@ -3345,6 +3429,7 @@ For a bad pending version, update with a corrected manifest or call `drophere_di
 | Artifact write | `drophere_publish_artifact`, `drophere_create_static_site`, `drophere_create_artifact`, `drophere_update_artifact`, `drophere_publish_uploaded_version`, `drophere_save_uploaded_version`, `drophere_deploy_saved_version`, `drophere_finalize_artifact`, `drophere_claim_artifact`, `drophere_duplicate_artifact`, `drophere_refresh_uploads`, `drophere_update_artifact_metadata`, `drophere_discard_pending_version`, `drophere_delete_artifact` |
 | Tags | `drophere_get_artifact_tags`, `drophere_set_artifact_tags`, `drophere_list_tags` |
 | Edit grants | `drophere_create_edit_grant`, `drophere_list_edit_grants`, `drophere_revoke_edit_grant` |
+| Editors | `drophere_add_editor`, `drophere_list_editors`, `drophere_remove_editor` |
 | Upload | `drophere_upload_file` |
 | Access | `drophere_set_artifact_access`, `drophere_set_artifact_password`, `drophere_unset_artifact_password` |
 | Collaboration | `drophere_set_collaboration`, `drophere_list_comments`, `drophere_add_comment`, `drophere_update_comment`, `drophere_delete_comment` |

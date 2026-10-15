@@ -239,6 +239,16 @@ If the user's content appears internal, sensitive, or intended for a specific au
 
 > "Should I restrict access to this? I can limit viewing to specific emails or an email domain (e.g., everyone @acme.com)."
 
+## Editors (multiple accounts editing one artifact)
+
+When the user wants a teammate to be able to edit their artifact, prefer editors over tokens. The owner adds the teammate's drophere account email; the teammate then publishes with their own API key — nothing secret is shared.
+
+- `drophere_add_editor` — `{ slug, email }` (REST: `POST /api/v1/artifact/:slug/editors`)
+- `drophere_list_editors` — list active editors
+- `drophere_remove_editor` — `{ slug, email }` or `{ slug, editorId }`
+
+As an editor, publish with the normal helper: `node publish.mjs --slug <slug> ./dist/`. It detects editor access, builds on the live version, and replaces the manifest with the directory contents. Editors have the same limits as edit grants (no delete, rollback, access/password changes, variables, or managing editors). If the update returns `403 You do not own this artifact`, ask the owner to run `drophere_add_editor` with the email of the account in `~/.drophere/credentials`.
+
 ## Edit Grants
 
 Artifact owners can create two kinds of artifact-scoped grants for collaborators or other agents. Use MCP tools first when available:

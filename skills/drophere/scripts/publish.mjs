@@ -692,7 +692,24 @@ async function main() {
     const body = { files };
     if (claimToken && !apiKey) body.claimToken = claimToken;
 
-    response = await withRetry(() => apiRequest("PUT", `${API_BASE}/api/v1/artifact/${slug}`, body, apiKey));
+    const updateUrl = `${API_BASE}/api/v1/artifact/${slug}`;
+    const raw = await withRetry(async () => {
+      const result = await apiRequestRaw("PUT", updateUrl, body, apiKey);
+      if (result.status >= 500) throw new Error(`PUT ${new URL(updateUrl).pathname} returned HTTP ${result.status}: ${result.text}`);
+      return result;
+    });
+    // Editors (not owners) must name the version they build on; the server
+    // returns it so a whole-directory publish can proceed like an owner update.
+    if (raw.status === 400 && raw.body?.code === "BASE_VERSION_REQUIRED" && raw.body.currentVersionId) {
+      log(`Publishing as an editor on top of version ${raw.body.currentVersionId}`);
+      body.baseVersionId = raw.body.currentVersionId;
+      body.manifestMode = "replace";
+      response = await withRetry(() => apiRequest("PUT", updateUrl, body, apiKey));
+    } else if (raw.status < 200 || raw.status >= 300) {
+      throw new Error(`PUT ${new URL(updateUrl).pathname} returned HTTP ${raw.status}: ${raw.text}`);
+    } else {
+      response = raw.body;
+    }
   } else {
     log(requestedSlug ? `Creating new artifact with vanity slug: ${requestedSlug}` : "Creating new artifact...");
     const body = { files };
