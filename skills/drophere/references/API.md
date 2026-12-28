@@ -87,8 +87,8 @@ expire after ten minutes and can complete once. The client serializes cookie
 mutations across tabs and rejects stale callbacks. Cancelling a fetch alone is
 not sufficient to cancel server-side login.
 
-Completion returns `success`, `email`, `isNewUser`, and `returnTo`, and sets the
-existing HttpOnly `dh_account` cookie. Only an `account`-purpose attempt returns
+Completion returns `success`, `email`, `isNewUser`, and `returnTo`, and sets
+both browser session cookies. Only an `account`-purpose attempt returns
 the account's existing `apiKey`, for the current account dashboard. A
 `browser`-purpose attempt never returns an API key. The purpose cannot change
 after challenge creation. Never place provider tokens or account keys in
@@ -115,7 +115,7 @@ The email fallback on this browser-purpose page uses
 `POST /api/auth/browser/verify-code` with `{email,code,returnContext}`. When
 supplied, the context requires the exact platform origin and is validated
 before code consumption. Successful verification returns
-`{success:true,email,returnTo}` and the account cookie, never an API key.
+`{success:true,email,returnTo}` and both browser sessions, never an API key.
 Existing callers may omit `returnContext`; their return destination is `/account`.
 
 Malformed requests return 400/415, invalid identity returns 401, an untrusted
@@ -182,10 +182,9 @@ The `apiKey` is permanent — store it securely and use it as a Bearer token for
 
 ### Refresh Browser Session
 
-Convert an existing Bearer-authenticated account session into the host-wide,
-HttpOnly browser session used by owner-only controls on artifact subdomains.
-The `/account` page calls this automatically; users do not need to sign out or
-enter another email code.
+The `/account` page uses the current Bearer login to refresh both browser
+sessions. Open the dashboard if an older session can view a private page
+but cannot use its editor.
 
 ```
 POST /api/auth/browser/session
@@ -200,10 +199,12 @@ POST /api/auth/browser/session
 { "success": true }
 ```
 
-The response refreshes the `dh_account` cookie for `.drophere.cc`. The cookie is
-`HttpOnly`, `Secure`, and is not returned in the JSON body. The API key is never
-placed in a URL or returned by this endpoint. Newly minted browser sessions are
-bound to the current API key and stop authenticating when that key is rotated.
+The response sets two `Secure`, `HttpOnly` cookies. `__Host-dh_account`
+authenticates platform requests on `drophere.cc` only. `dh_account` lets the
+server render permitted sites and previews under `.drophere.cc`. It cannot
+authenticate platform API calls. Older domain cookies remain valid for viewing
+until expiry. Logout clears both cookies. New sessions expire after 30 days
+or when the API key is rotated.
 
 **Errors:**
 | Status | Error |
@@ -355,6 +356,18 @@ The delegated MCP server exposes exactly two tools:
 
 - `drophere_read_url`: reads a known direct, handle, or active custom-domain URL. It resolves the URL in Drophere, then fetches the canonical direct artifact host. It never forwards the token to the supplied custom hostname.
 - `drophere_fetch`: compatibility fetch for one known artifact slug. It returns the actual entrypoint text, not metadata only.
+
+Pass `maxBytes` from 1 to 163,840. Start with `offset: 0` and use the returned
+`nextOffset` until it is null. A text read may need up to four bytes for one
+UTF-8 character. File reads use the stored bytes without injected controls.
+A continuation requires a valid byte range. An invalid offset or unavailable
+range returns `416`. Inconsistent storage or range responses return `502`.
+
+Each account shares 9,830,400 bytes per minute across its direct and delegated
+MCP URL reads. Visitor tokens share a budget by verified email. Each request
+reserves the requested window in advance, with a four-byte minimum. Markdown
+conversion reserves 2,000,000 bytes. A tool error reports `429 READ_RATE_LIMITED`
+with a retry interval or `503 READ_BUDGET_UNAVAILABLE` if metering fails.
 
 The account-authenticated MCP server also exposes `drophere_read_url`, plus the normal owner tools. It uses the account identity for the live allowlist decision.
 
@@ -730,6 +743,21 @@ REST create/update responses use `uploads` for direct HTTP `PUT`s. MCP create/up
 | 402 | `ACCOUNT_REQUIRED` | A signed-in account is required before claiming a vanity artifact slug |
 | 402 | `PLAN_REQUIRED` | The signed-in account does not have `custom_artifact_slugs` |
 | 409 | `CUSTOM_SLUG_UNAVAILABLE` | The slug is already used by an artifact, retained reservation, or handle |
+
+**Request body limits**
+
+| Request | Maximum body |
+| --- | ---: |
+| Create or update artifact JSON, including paid machine creation | 4 MiB |
+| Finalize an artifact, including a paid machine artifact, or refresh an anonymous upload | 64 KiB |
+| Email code sign-in, visitor token exchange, password verification or feedback | 64 KiB |
+| Google and federated sign-in | 20,000 bytes |
+| Slack or Stripe webhook | 1 MiB |
+| Pasted comment image | 8 MiB |
+
+Drophere checks the declared length and counts bytes while reading. An
+oversized body returns `413`. The JSON and webhook routes include `maxBytes`.
+These limits are separate from the file bytes sent to the upload URL.
 
 **Upload size limits:**
 
@@ -1332,6 +1360,13 @@ HTML Quick Edit changes one visible static text node while preserving every othe
 
 The account library exposes **edit text** for eligible artifacts. The same workflow is available through REST for agents and scripts.
 
+Call the feature lookup, editor frame, preview and publish routes only on
+`https://drophere.cc`. They return `404` on hosted sites and custom domains.
+REST clients use an owner Bearer token. In the browser, the trusted editor
+supplies the session ID and `X-Drophere-Quick-Edit-Grant` for preview and publish.
+The grant lasts 10 minutes and binds the browser session, owner, embedding
+site and version. Publish and undo return a new grant for the updated version.
+
 #### Resolve Account Features
 
 ```
@@ -1351,7 +1386,7 @@ GET /api/v1/me/features
 POST /api/v1/artifact/:slug/quick-edits/preview
 ```
 
-**Auth:** Required (artifact owner Bearer token or same-origin Drophere account session)
+**Auth:** Required (artifact owner Bearer token or trusted browser editor with its grant)
 
 **Body:**
 ```json
@@ -1417,10 +1452,12 @@ Uses the same body as preview, with optional `summary`. Publishing rechecks feat
 |--------|------|---------|
 | 400 | `INVALID_BODY`, `INVALID_FILE_PATH`, `BASE_VERSION_REQUIRED`, `INVALID_PATCH` | Request body or required patch fields are invalid |
 | 401 | `AUTHENTICATION_REQUIRED` | No valid account or Bearer authentication |
-| 403 | `INVALID_ORIGIN` | Account-cookie mutation did not come from the main Drophere origin |
+| 403 | `INVALID_ORIGIN` | The request came from outside the platform origin |
+| 403 | `INVALID_FRAME_GRANT` | Reload the editor to obtain a valid grant for this version |
 | 404 | `FEATURE_NOT_ENABLED`, `ARTIFACT_NOT_FOUND`, `FILE_NOT_FOUND` | Feature, owned artifact, or target file is unavailable |
 | 409 | `NO_LIVE_VERSION`, `STALE_BASE_VERSION`, `PENDING_VERSION_EXISTS` | Artifact state prevents a safe immutable publish |
 | 413 | `HTML_TOO_LARGE` | Source exceeds the 2 MiB editor cap |
+| 413 | `PROXY_MANIFEST_TOO_LARGE` | Replace the proxy configuration with one at most 64 KiB long |
 | 415 | `UNSUPPORTED_FILE_TYPE`, `UNSUPPORTED_ENCODING` | Target is not UTF-8 HTML |
 | 422 | `INVALID_LOCATOR`, `TARGET_NOT_FOUND`, `TARGET_CHANGED`, `UNSUPPORTED_ELEMENT`, `EMPTY_REPLACEMENT`, `TEXT_TOO_LARGE` | Source patch could not be applied safely |
 | 429 | `RATE_LIMITED` | Per-user publish limit exceeded |
@@ -1894,7 +1931,15 @@ Static sites can call authenticated APIs via `/_proxy/*` paths without exposing 
 
 ### Manifest Format
 
-Place `.drophere/proxy.json` in your artifact's files:
+Keep `.drophere/proxy.json` at or below 64 KiB. Replace larger existing
+files before publishing again. A size violation returns `413` at upload
+or use and `409` if found during finalization. Use up to 20 routes, each
+with a path of up to 2,048 characters and an upstream URL of up to 4,096
+characters. A route can set up to 32 headers. Names allow 128 characters
+and values allow 8,192 characters before and after variable substitution.
+An oversized expanded value returns `422`.
+
+Example file
 
 ```json
 {
@@ -1926,9 +1971,22 @@ Place `.drophere/proxy.json` in your artifact's files:
 
 ### Rate Limiting
 
-Default: 100 requests/hour/IP per route. Override per route with `"rateLimit": "20/hour/ip"`.
+The default is 100 requests per hour per route and IP. Use a positive
+integer in `{count}/{second|minute|hour}/ip`, for example `20/hour/ip`.
+Each route and IP must also stay within all three platform limits of 5 per
+second, 120 per minute and 1,200 per hour.
 
-Format: `{count}/{second|minute|hour}/ip`
+| Scope | Requests per minute | Concurrent requests | Response bytes per hour |
+| --- | ---: | ---: | ---: |
+| Account across sites | 600 | 16 | 256 MiB |
+| Each anonymous or machine site | 60 | 4 | 32 MiB |
+
+The proxy reserves bytes before each fetch and releases unused capacity on
+completion. Normal responses allow 10 MiB and 30 seconds. Server-sent events
+allow 2 MiB and 5 minutes. Headers must arrive within 30 seconds in both cases.
+The proxy returns `429` for exhausted capacity, `503` if metering fails, `502`
+for a declared response larger than the platform limit and `504` for a timeout.
+After the headers go out, an overrun ends the stream.
 
 ### Security
 
@@ -1937,9 +1995,7 @@ Format: `{count}/{second|minute|hour}/ip`
 - DNS verification fails closed; a temporary DNS failure returns `502` until the public upstream resolves again
 - `Set-Cookie` headers from upstream are stripped
 - Only `Content-Type` and `Accept` headers forwarded from client
-- Max request body: 10 MB
-- Max 20 routes per manifest
-- SSE (Server-Sent Events) streaming works transparently
+- The request body limit is 10 MiB.
 
 ### Client Usage
 
@@ -2162,7 +2218,14 @@ POST   /api/v1/artifact/:slug/comments/attachments
 GET    /api/v1/artifact/:slug/comments/attachments/:attachmentId
 ```
 
-Owners and owner-authenticated agents can moderate every thread. Commenters can delete only their own undeleted messages. Attachments are served through Drophere gates and never as direct public bucket URLs.
+Owners and owner-authenticated agents can moderate every thread. Commenters can delete only their own undeleted messages. Attachments require the same access check as comments. Pasted images have an 8 MiB limit. Larger uploads return `413`.
+
+Browser comments use a trusted Drophere frame. Each 30-minute ticket belongs
+to one host and one site. Scripts on a hosted page cannot use browser cookies
+to read comments, download attachments or identify a signed-in visitor.
+API clients must use their own credentials. Reload older open pages to get a
+new ticket. Anonymous commenters who lost an old identity can ask the owner
+to delete their earlier comments.
 
 Agents should prefer the MCP tools for parity: `drophere_list_comments`, `drophere_add_comment`, `drophere_update_comment`, `drophere_delete_comment`, and `drophere_set_collaboration`.
 
@@ -2181,7 +2244,7 @@ PATCH /api/v1/artifact/:slug/annotations/:id
 
 ## Visitor Authentication
 
-Visitors to restricted artifacts verify their email via a one-time code. After verification, a session cookie is set on `.drophere.cc` for 30 days.
+Visitors to restricted artifacts verify their email via a one-time code. Verification applies to one site on one host. Direct, handle and custom-domain links can therefore prompt separately. Browsers with an old shared visitor cookie must verify again.
 
 ### Request Visitor Code
 
@@ -2216,11 +2279,19 @@ Note: If the email is not on the allowlist, the endpoint still returns 200 but d
 POST /api/v1/visitor/verify-code
 ```
 
-**Auth:** None
+Open the restricted page directly over HTTPS. The verification form sends
+the request to its own origin with the signed, host-only gate cookie and
+the `gateIntent` value from that page. The gate expires after 15 minutes.
+Agents use `POST /api/v1/visitor/agent-access-token` instead.
 
 **Body:**
 ```json
-{ "email": "alice@acme.com", "code": "ABCD-EFGH", "slug": "bold-canvas" }
+{
+  "email": "alice@acme.com",
+  "code": "<email code>",
+  "slug": "bold-canvas",
+  "gateIntent": "<value supplied by the gate>"
+}
 ```
 
 **Response (200):**
@@ -2228,13 +2299,15 @@ POST /api/v1/visitor/verify-code
 { "success": true, "email": "alice@acme.com" }
 ```
 
-Sets cookie: `dh_visitor` on `.drophere.cc` (30-day TTL, HttpOnly, Secure).
+The response sets `__Host-dh_visitor_<slug>` for 30 days on the current host
+with `Secure` and `HttpOnly`. It clears the gate cookie.
 
 **Errors:**
 | Status | Error |
 |--------|-------|
 | 400 | Invalid email, missing code or slug |
 | 401 | Invalid or expired code |
+| 403 | `INVALID_VISITOR_GATE`. Reopen the restricted page and try again. |
 
 ---
 
