@@ -8,11 +8,11 @@
 // stderr: progress, errors
 
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, constants, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { homedir } from "node:os";
-import { basename, extname, join, posix, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -232,68 +232,81 @@ function resolveApiKey(flagValue) {
   return "";
 }
 
-// ---------------------------------------------------------------------------
-// Hash file (streaming SHA-256)
-// ---------------------------------------------------------------------------
-
-function hashFile(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve("sha256:" + hash.digest("hex")));
-    stream.on("error", reject);
-  });
+// Never follow a project link, including on a second open after the API call.
+// Check both the path and the opened descriptor before reading any bytes.
+function checkedOpen(file) {
+  const { path, root, dev, ino, size } = file;
+  const validate = () => {
+    const real = realpathSync(path);
+    const rel = relative(root, real);
+    if (real !== path || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) {
+      throw new Error("File escaped the selected root or changed: " + path);
+    }
+    const info = lstatSync(path);
+    if (!info.isFile() || info.dev !== dev || info.ino !== ino || info.size !== size) {
+      throw new Error("File changed during publish: " + path);
+    }
+  };
+  validate();
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.dev !== dev || info.ino !== ino || info.size !== size) {
+      throw new Error("File changed during publish: " + path);
+    }
+    validate();
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
 }
 
-// ---------------------------------------------------------------------------
-// Scan files — build manifest + fileMap
-// ---------------------------------------------------------------------------
-
 async function scanFiles(inputs) {
-  const files = [];       // {path, size, contentType, hash}
-  const fileMap = {};     // relPath -> absolute local path
-
-  for (const input of inputs) {
-    const abs = resolve(input);
-    const stat = statSync(abs, { throwIfNoEntry: false });
-    if (!stat) { err(`Not a file or directory: ${input}`); process.exit(1); }
-
-    if (stat.isDirectory()) {
-      // Recursive walk
-      const entries = readdirSync(abs, { recursive: true });
-      // Sort for deterministic order
-      entries.sort();
-      for (const entry of entries) {
-        // Normalize to forward slashes for comparison
-        const relPath = entry.split(sep).join(posix.sep);
-        // Skip hidden files and .drophere directory
-        if (relPath.split(posix.sep).some((p) => p.startsWith("."))) continue;
-        if (relPath.startsWith(STATE_DIR)) continue;
-
-        const fullPath = join(abs, entry);
-        const fstat = statSync(fullPath, { throwIfNoEntry: false });
-        if (!fstat || !fstat.isFile()) continue;
-
-        const size = fstat.size;
-        const ct = contentType(fullPath);
-        const hash = await hashFile(fullPath);
-
-        files.push({ path: relPath, size, contentType: ct, hash });
-        fileMap[relPath] = fullPath;
-      }
-    } else if (stat.isFile()) {
-      const relPath = basename(abs);
-      const size = stat.size;
-      const ct = contentType(abs);
-      const hash = await hashFile(abs);
-
-      files.push({ path: relPath, size, contentType: ct, hash });
-      fileMap[relPath] = abs;
+  const files = [];
+  const fileMap = Object.create(null);
+  async function visit(root, path) {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink() || realpathSync(path) !== path) {
+      throw new Error("Refusing symbolic link: " + path);
     }
+    if (info.isDirectory()) {
+      for (const entry of readdirSync(path).sort()) {
+        if (!entry.startsWith(".")) await visit(root, join(path, entry));
+      }
+      return;
+    }
+    if (!info.isFile()) throw new Error("Not a regular file: " + path);
+    const rel = relative(root, path).split(sep).join(posix.sep);
+    const file = { path, root, dev: info.dev, ino: info.ino, size: info.size };
+    const digest = createHash("sha256");
+    const stream = createReadStream(path, { fd: checkedOpen(file), autoClose: true });
+    for await (const chunk of stream) digest.update(chunk);
+    const hash = "sha256:" + digest.digest("hex");
+    files.push({ path: rel, size: info.size, contentType: contentType(path), hash });
+    fileMap[rel] = { ...file, hash };
   }
-
+  for (const input of inputs) {
+    const selected = resolve(input);
+    const info = lstatSync(selected);
+    if (info.isSymbolicLink()) throw new Error("Refusing symbolic link: " + input);
+    const path = realpathSync(selected);
+    await visit(info.isDirectory() ? path : dirname(path), path);
+  }
   return { files, fileMap };
+}
+
+function readUpload(file) {
+  const fd = checkedOpen(file);
+  try {
+    const bytes = readFileSync(fd);
+    if ("sha256:" + createHash("sha256").update(bytes).digest("hex") !== file.hash) {
+      throw new Error("File changed during publish: " + file.path);
+    }
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -444,15 +457,15 @@ async function uploadFiles(uploads, fileMap) {
 
     for (const upload of uploads) {
       const localFile = fileMap[upload.path];
-      if (!localFile || !existsSync(localFile)) {
+      if (!localFile) {
         err(`Local file not found for path: ${upload.path}`);
         uploadErrors++;
         continue;
       }
 
       debug(`Uploading: ${upload.path}`);
-      const fileData = readFileSync(localFile);
-      const uploadCt = upload.headers?.["Content-Type"] || contentType(localFile);
+      const fileData = readUpload(localFile);
+      const uploadCt = upload.headers?.["Content-Type"] || contentType(localFile.path);
 
       let result;
       try {

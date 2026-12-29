@@ -112,9 +112,7 @@ JSON POST bodies.
 
 The email fallback on this browser-purpose page uses
 `POST /api/auth/browser/request-code` with `{email,returnContext}` and
-`POST /api/auth/browser/verify-code` with `{email,code,returnContext}`. When
-supplied, the context requires the exact platform origin and is validated
-before code consumption. Successful verification returns
+`POST /api/auth/browser/verify-code` with `{email,code,returnContext}`. Both calls require JSON and the exact platform Origin. Verification requires the HttpOnly attempt cookie from the requesting browser. The server validates any supplied return context before consuming the code. Successful verification returns
 `{success:true,email,returnTo}` and both browser sessions, never an API key.
 Existing callers may omit `returnContext`; their return destination is `/account`.
 
@@ -145,11 +143,11 @@ POST /api/auth/agent/request-code
 }
 ```
 
-Codes expire after 15 minutes. If a valid code already exists (created within the last 10 minutes), no new email is sent.
+Codes expire after 15 minutes. Login allows one code per recipient per 60 seconds. Visitor codes allow one per site and up to three sites per recipient per minute. Both share a five-code hourly limit per recipient. The service accepts ten requests per client IP per ten minutes and 1,000 per hour overall. A denied request returns 429 with Retry-After. An unavailable limiter returns 503.
 
 ### Verify Code
 
-Exchange the email code for a persistent API key.
+Exchange an agent code for a persistent API key. This endpoint sets no browser cookies.
 
 ```
 POST /api/auth/agent/verify-code
@@ -696,7 +694,7 @@ POST /api/v1/artifact
 | `files[].size` | `number` | Yes | File size in bytes (>= 0) |
 | `files[].contentType` | `string` | Yes | MIME type |
 | `files[].hash` | `string` | No | SHA-256 hash for incremental deploys |
-| `ttlSeconds` | `number` | No | Expiry for authenticated users. Anonymous always = 24h |
+| `ttlSeconds` | `number` | No | Use integer seconds from 1 through 31,536,000. Invalid values return 400 (INVALID_TTL). For authenticated REST and MCP publishes, omitting the TTL or exceeding 86,400 seconds uses persistent quota. Anonymous publishes always expire after 24 hours. New expiring artifacts enter cleanup seven days after expiry. |
 | `slug` | `string` | No | Paid vanity artifact URL slug. Authenticated persistent artifacts only. Lowercase letters, numbers, and hyphens, 2-63 chars; no leading/trailing hyphen. |
 | `lang` | `string` | No | Language for generated slug words: `en` (default) or `es`. Always validated (invalid values return `400 INVALID_LANG`) but has no effect when `slug` is provided |
 | `viewer` | `ViewerMetadata` | No | Optional `title`, `description`, `ogImagePath`, `spaMode`, `markdownDownload` |
@@ -3323,7 +3321,7 @@ POST /api/slack/interact
 
 `/api/slack/events` handles Slack URL verification, app mentions, and DM/group-DM message events. `/api/slack/interact` handles the message shortcut callback.
 
-Slack-hosted artifacts are anonymous. By default they are restricted to the workspace's configured email domains; a `--public` mention option can publish without that restriction.
+New Slack uploads expire after 30 days. Signed mentions and shortcuts share ten operations per user per hour and 100 per workspace per day. Each workspace can reserve 500 files and 1 GiB over the 37-day retention and cleanup window. Slack-hosted artifacts are anonymous. By default they are restricted to the workspace's configured email domains; a `--public` mention option can publish without that restriction.
 
 ---
 
@@ -3364,7 +3362,7 @@ Content-Type: application/json
 [{ "name": "Alice", "score": 100 }]
 ```
 
-Body must be valid JSON, max 100KB.
+Body must be valid JSON. The Worker stops reading on overflow at 100 KiB. Each Store allows up to 128 keys and 8 MiB of JSON, including writes through MCP. Replacements count the byte difference. Deletion and expiry release capacity. Service-wide limits are 100,000 writes and 1 GiB of submitted values per day. Exceeding a quota returns 429 (STORE_QUOTA_EXCEEDED). Retry a 503 (RETRY_WRITE) later.
 
 **Response (200):**
 ```json
